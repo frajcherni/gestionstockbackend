@@ -13,4 +13,8 @@ router.put('/:id/website-settings', articleController.updateArticleWebsiteSettin
 router.post('/:id/website-images', articleController.uploadWebsiteImages);
 router.delete('/:id/website-images/:imageIndex', articleController.removeWebsiteImage);
 
+router.post('/:id/main-image', articleController.uploadMainImage);
+router.put('/:id/main-image', articleController.setMainImage);
+router.delete('/:id/main-image', articleController.removeMainImage);
+
 module.exports = router;

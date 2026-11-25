@@ -466,8 +466,7 @@ exports.deleteArticle = async (req, res) => {
 exports.updateArticleWebsiteSettings = async (req, res) => {
   try {
     const { id } = req.params;
-    const { on_website, is_offre, is_top_seller, is_new_arrival, Description } =
-      req.body;
+    const body = req.body || {};
 
     const articleRepo = AppDataSource.getRepository(Article);
 
@@ -479,17 +478,138 @@ exports.updateArticleWebsiteSettings = async (req, res) => {
       return res.status(404).json({ message: "Article not found" });
     }
 
-    // Update website settings
-    article.on_website = on_website;
-    article.is_offre = is_offre;
-    article.is_top_seller = is_top_seller;
-    article.is_new_arrival = is_new_arrival;
-    article.website_description = Description;
-    article.updated_at = new Date();
+    // Only the fields actually sent are changed. The ERP sends
+    // `website_description`; this used to read `Description`, so the
+    // description was never saved. `Description` is still accepted.
+    const flag = (v) => v === true || v === "true";
+    if (body.on_website !== undefined) article.on_website = flag(body.on_website);
+    if (body.is_offre !== undefined) article.is_offre = flag(body.is_offre);
+    if (body.is_top_seller !== undefined) article.is_top_seller = flag(body.is_top_seller);
+    if (body.is_new_arrival !== undefined) article.is_new_arrival = flag(body.is_new_arrival);
+
+    const description =
+      body.website_description !== undefined ? body.website_description : body.Description;
+    if (description !== undefined) {
+      article.website_description =
+        description === null ? null : String(description).trim() || null;
+    }
 
     const updatedArticle = await articleRepo.save(article);
 
-    res.json(updatedArticle);
+    res.json(formatArticle(updatedArticle));
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+/**
+ * Deletes an uploaded image file unless another article still points at it.
+ * Matching on the file name covers rows that stored an absolute path.
+ */
+async function unlinkIfUnused(relPath, articleId) {
+  const rel = toRelativePath(relPath);
+  if (!rel) return;
+  const name = path.basename(rel);
+  const [{ count }] = await AppDataSource.query(
+    "SELECT COUNT(*)::int AS count FROM articles WHERE id <> $1 AND (image LIKE $2 OR website_images LIKE $2)",
+    [articleId, `%${name}%`]
+  );
+  if (count > 0) return;
+  const abs = path.join(UPLOAD_ROOT, "..", rel);
+  if (fs.existsSync(abs)) fs.unlinkSync(abs);
+}
+
+/**
+ * POST /articles/:id/main-image (multipart, field "image")
+ * Sets a new main image. The previous main image is not deleted: it moves
+ * to the front of the other images, where it can be removed or chosen again.
+ */
+exports.uploadMainImage = async (req, res) => {
+  uploadMiddleware(req, res, async function (err) {
+    if (err) {
+      return res.status(400).json({ message: err.message });
+    }
+    try {
+      if (!req.file) {
+        return res.status(400).json({ message: "Aucune image reçue" });
+      }
+      const articleRepo = AppDataSource.getRepository(Article);
+      const article = await articleRepo.findOne({ where: { id: parseInt(req.params.id) } });
+      if (!article) {
+        if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+        return res.status(404).json({ message: "Article not found" });
+      }
+
+      const others = (article.website_images || []).map(toRelativePath).filter(Boolean);
+      const oldMain = toRelativePath(article.image);
+      article.image = fileToRelative(req.file);
+      article.website_images = oldMain ? [oldMain, ...others] : others;
+
+      const saved = await articleRepo.save(article);
+      res.json({ message: "Image principale mise à jour", article: formatArticle(saved) });
+    } catch (error) {
+      if (req.file && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+      res.status(500).json({ message: error.message });
+    }
+  });
+};
+
+/**
+ * PUT /articles/:id/main-image  { index }
+ * Makes website_images[index] the main image. The current main image (if
+ * any) takes its place among the other images, so nothing is lost.
+ */
+exports.setMainImage = async (req, res) => {
+  try {
+    const index = parseInt(req.body && req.body.index, 10);
+    const articleRepo = AppDataSource.getRepository(Article);
+    const article = await articleRepo.findOne({ where: { id: parseInt(req.params.id) } });
+    if (!article) {
+      return res.status(404).json({ message: "Article not found" });
+    }
+
+    const others = (article.website_images || []).map(toRelativePath).filter(Boolean);
+    if (isNaN(index) || index < 0 || index >= others.length) {
+      return res.status(400).json({ message: "Invalid image index" });
+    }
+
+    const chosen = others[index];
+    const oldMain = toRelativePath(article.image);
+    if (oldMain) others[index] = oldMain;
+    else others.splice(index, 1);
+
+    article.image = chosen;
+    article.website_images = others;
+
+    const saved = await articleRepo.save(article);
+    res.json({ message: "Image principale choisie", article: formatArticle(saved) });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+/**
+ * DELETE /articles/:id/main-image
+ * Removes the main image. When other images exist, the first one becomes
+ * the main image so the product never loses its cover picture.
+ */
+exports.removeMainImage = async (req, res) => {
+  try {
+    const articleRepo = AppDataSource.getRepository(Article);
+    const article = await articleRepo.findOne({ where: { id: parseInt(req.params.id) } });
+    if (!article) {
+      return res.status(404).json({ message: "Article not found" });
+    }
+
+    const oldMain = article.image;
+    const others = (article.website_images || []).map(toRelativePath).filter(Boolean);
+    article.image = others.length ? others.shift() : null;
+    article.website_images = others;
+
+    const saved = await articleRepo.save(article);
+    if (oldMain) await unlinkIfUnused(oldMain, article.id);
+
+    res.json({ message: "Image principale supprimée", article: formatArticle(saved) });
   } catch (error) {
     res.status(500).json({ message: error.message });
   }
@@ -612,9 +732,8 @@ exports.removeWebsiteImage = async (req, res) => {
 
     const updatedArticle = await articleRepo.save(article);
 
-    // Delete physical file
-    const absPath = path.join(UPLOAD_ROOT, "..", toRelativePath(imageToRemove));
-    if (fs.existsSync(absPath)) fs.unlinkSync(absPath);
+    // Delete physical file (kept if another article still uses it)
+    await unlinkIfUnused(imageToRemove, article.id);
 
 
     res.json({
@@ -641,7 +760,10 @@ exports.searchArticles = async (req, res) => {
     if (isNaN(pageNumber) || pageNumber < 1) pageNumber = 1;
     if (isNaN(limitNumber) || limitNumber < 1) limitNumber = 50;
 
-    limitNumber = Math.min(limitNumber, 100);
+    // The shop loads its whole catalogue in one call (limit 1000); with the
+    // old cap of 100 every website article past the 100th was missing there.
+    const websiteOnly = req.body.onWebsite === true || req.body.onWebsite === "true";
+    limitNumber = Math.min(limitNumber, websiteOnly ? 1000 : 100);
     const offset = (pageNumber - 1) * limitNumber;
 
 
@@ -706,7 +828,7 @@ exports.searchArticles = async (req, res) => {
     // Enhanced search condition (Designation, Nom, Category, Supplier)
     if (q !== "") {
       qb.andWhere(
-        "(article.reference ILIKE :term OR article.designation ILIKE :term OR article.nom ILIKE :term OR categorie.nom ILIKE :term OR fournisseur.raison_sociale ILIKE :term)",
+        "(article.reference ILIKE :term OR article.designation ILIKE :term OR article.nom ILIKE :term OR categorie.nom ILIKE :term OR sousCategorie.nom ILIKE :term OR fournisseur.raison_sociale ILIKE :term)",
         { term: `%${q}%` }
       );
     }
