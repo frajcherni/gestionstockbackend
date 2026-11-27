@@ -121,9 +121,10 @@ exports.createArticle = async (req, res) => {
       const categorieRepo = AppDataSource.getRepository(Categorie);
       const articleRepo = AppDataSource.getRepository(Article);
 
-      // CHECK IF REFERENCE ALREADY EXISTS
+      // CHECK IF REFERENCE ALREADY EXISTS — among active articles only: a deactivated
+      // article (kept because documents use it) must not block its reference
       const existingArticle = await articleRepo.findOne({
-        where: { reference: req.body.reference }
+        where: { reference: req.body.reference, active: true }
       });
 
       if (existingArticle) {
@@ -329,8 +330,9 @@ exports.updateArticle = async (req, res) => {
 
       // CHECK IF REFERENCE ALREADY EXISTS (and it's not the current article)
       if (reference && reference !== article.reference) {
+        // Active articles only — a deactivated article must not block its reference
         const existingArticle = await articleRepository.findOne({
-          where: { reference: reference }
+          where: { reference: reference, active: true }
         });
 
         if (existingArticle) {
